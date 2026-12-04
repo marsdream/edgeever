@@ -1,0 +1,119 @@
+name: Deploy EdgeEver to Cloudflare
+
+# Downstream deployment workflow for this fork.
+# Mirrors the upstream "Deploy personal EdgeEver" pipeline but targets this
+# repository and this instance's Cloudflare resources.
+#
+# The upstream sync workflow preserves .github/workflows/** in deployment
+# forks, so this file survives upstream updates.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Update channel to publish before deploying
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - edge
+  schedule:
+    # 02:41 UTC daily (10:41 Asia/Shanghai) — after the upstream sync job.
+    - cron: "41 2 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgeever-cloudflare-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy EdgeEver Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      EDGE_EVER_WORKER_NAME: edgeever
+      EDGE_EVER_D1_DATABASE_NAME: edgeever
+      EDGE_EVER_D1_DATABASE_ID: ${{ secrets.EDGE_EVER_D1_DATABASE_ID }}
+      EDGE_EVER_R2_BUCKET_NAME: edgeever-resources
+      EDGE_EVER_AUTH_USERNAME: admin
+      EDGE_EVER_AUTH_PASSWORD_HASH: ${{ secrets.EDGE_EVER_AUTH_PASSWORD_HASH }}
+      EDGE_EVER_SESSION_TTL_DAYS: "400"
+      EDGE_EVER_CUSTOM_DOMAIN: note.277360770.xyz
+      EDGE_EVER_DEPLOYMENT_URL: https://note.277360770.xyz
+      EDGE_EVER_DEPLOYMENT_TRIGGER: ${{ github.event_name == 'workflow_dispatch' && 'manual' || 'schedule' }}
+      EDGE_EVER_DEPLOYMENT_METHOD: github_actions
+
+    steps:
+      - name: Resolve upstream release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_CHANNEL: ${{ inputs.channel || 'stable' }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_CHANNEL" == "edge" ]]; then
+            ref="upstream/main"
+            version="edge"
+          else
+            ref="$(gh api repos/tianma-if/edgeever/releases/latest --jq '.tag_name')"
+            version="${ref#v}"
+          fi
+          {
+            echo "ref=${ref}"
+            echo "version=${version}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "deploying ref=${ref} version=${version}"
+
+      - name: Checkout deployment source
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: |
+          for attempt in 1 2 3; do
+            if bun install --frozen-lockfile; then
+              exit 0
+            fi
+            if [[ "$attempt" = "3" ]]; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
+
+      - name: Deploy EdgeEver Worker
+        run: bun run deploy
+
+      - name: Verify deployed instance
+        env:
+          EXPECTED_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          base="https://note.277360770.xyz"
+
+          health="$(curl -fsS --max-time 20 "${base}/api/health")"
+          echo "health: ${health}"
+          echo "${health}" | grep -q '"ok":true'
+
+          release="$(curl -fsS --max-time 20 "${base}/api/release")"
+          echo "release: ${release}"
+          if [[ "$EXPECTED_VERSION" != "edge" ]]; then
+            actual="$(echo "${release}" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("version","")).lstrip("v"))')"
+            if [[ "$actual" != "$EXPECTED_VERSION" ]]; then
+              echo "version mismatch: expected ${EXPECTED_VERSION}, got ${actual}" >&2
+              exit 1
+            fi
+          fi
+
+          echo "[ok] deployment verified at ${base}"
