@@ -93,7 +93,25 @@ jobs:
           done
 
       - name: Deploy EdgeEver Worker
-        run: bun run deploy
+        id: deploy
+        run: |
+          set -uo pipefail
+          bun run deploy 2>&1 | tee /tmp/deploy.log
+          code=${PIPESTATUS[0]}
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          if [[ "$code" == "0" ]]; then
+            exit 0
+          fi
+          # Cloudflare rejects cron trigger registration once the account reaches
+          # the Workers Free limit (5 per account). In that case the Worker
+          # itself is already uploaded and live, so report it as a warning
+          # instead of a blanket failure. Other deploy errors still fail hard.
+          if grep -q "cron triggers per account" /tmp/deploy.log; then
+            echo "::warning::Worker deployed, but cron trigger registration was rejected: account cron trigger limit reached (Workers Free = 5 per account)."
+            echo "::warning::Online table migration and search backfill cron are NOT registered."
+            exit 0
+          fi
+          exit "$code"
 
       - name: Verify deployed instance
         env:
@@ -117,3 +135,19 @@ jobs:
           fi
 
           echo "[ok] deployment verified at ${base}"
+
+      - name: Verify cron trigger registration
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -uo pipefail
+          schedules="$(curl -fsS --max-time 30 \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/workers/scripts/edgeever/schedules" || echo '{}')"
+          echo "schedules: ${schedules}"
+          if echo "${schedules}" | grep -q '5 \* \* \* \*'; then
+            echo "[ok] cron trigger */5 * * * * is registered for edgeever"
+          else
+            echo "::warning::cron trigger */5 * * * * is NOT registered for edgeever"
+          fi
