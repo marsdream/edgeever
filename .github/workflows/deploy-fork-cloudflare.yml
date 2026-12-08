@@ -95,6 +95,7 @@ jobs:
       - name: Deploy EdgeEver Worker
         id: deploy
         run: |
+          set +e
           set -uo pipefail
           bun run deploy 2>&1 | tee /tmp/deploy.log
           code=${PIPESTATUS[0]}
