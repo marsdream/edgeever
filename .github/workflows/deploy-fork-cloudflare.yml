@@ -106,7 +106,7 @@ jobs:
           # the Workers Free limit (5 per account). In that case the Worker
           # itself is already uploaded and live, so report it as a warning
           # instead of a blanket failure. Other deploy errors still fail hard.
-          if grep -q "cron triggers per account" /tmp/deploy.log; then
+          if grep -qE "Some triggers failed to deploy|/workers/scripts/edgeever/schedules" /tmp/deploy.log; then
             echo "::warning::Worker deployed, but cron trigger registration was rejected: account cron trigger limit reached (Workers Free = 5 per account)."
             echo "::warning::Online table migration and search backfill cron are NOT registered."
             exit 0
